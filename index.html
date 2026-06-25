@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>생활기록부 정정 실시간 공유 워크 스페이스</title>
+  <!-- Tailwind CSS 및 Babel (리액트 브라우저 즉시 구동용 브릿지) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState } = React;
+
+    function App() {
+      // --- 시스템 핵심 상태 관리 ---
+      const [currentStep, setCurrentStep] = useState('gate'); // gate, workspace, request, subject, homeroom, upload
+      const [selectedSubjectTeacher, setSelectedSubjectTeacher] = useState(null); 
+      const [loginMode, setLoginMode] = useState('teacher'); // teacher 또는 admin
+
+      // 학교 인프라 마스터 설정 데이터
+      const [adminConfig, setAdminConfig] = useState({
+        schoolCode: '세교2026',
+        schoolName: '세교중학교',
+        adminPassword: '1234'
+      });
+      
+      // 게이트웨이 입력 폼 상태
+      const [inputSchoolCode, setInputSchoolCode] = useState('');
+      const [setupCode, setSetupCode] = useState('세교2026');
+      const [setupName, setSetupName] = useState('세교중학교');
+      const [setupPassword, setSetupPassword] = useState('1234');
+      
+      // 현재 활성화된 학교 정보
+      const [activeSchool, setActiveSchool] = useState(null);
+
+      // --- 나이스 동적 매핑 학생 데이터베이스 ---
+      const [students, setStudents] = useState([]);
+      // 실시간 상신된 정정 요청 타임라인
+      const [requests, setRequests] = useState([]);
+
+      // 조회 및 입력용 상태 필터
+      const [filterGrade, setFilterGrade] = useState(3);
+      const [filterClass, setFilterClass] = useState(1);
+      const [selectedStudentId, setSelectedStudentId] = useState('');
+      const [reqType, setReqType] = useState('교과별 세부능력 및 특기사항');
+      const [selectedSubSubject, setSelectedSubSubject] = useState(''); // 세부 교과명 선택 상태
+      const [beforeText, setBeforeText] = useState('');
+      const [afterText, setAfterText] = useState('');
+
+      // 업로드 진행 로그 상태 트래킹
+      const [uploadLogs, setUploadLogs] = useState([]);
+
+      // ========================================================
+      // 🔥 [나이스 다중 엑셀/CSV 정교화된 정형 데이터 파싱 매칭 엔진]
+      // ========================================================
+      const parseCSVLine = (line) => {
+        const result = [];
+        let current = '';
+        let inQuotes = false;
+        for (let i = 0; i < line.length; i++) {
+          const char = line[i];
+          if (char === '"') {
+            inQuotes = !inQuotes;
+          } else if (char === ',' && !inQuotes) {
+            result.push(current.trim());
+            current = '';
+          } else {
+            current += char;
+          }
+        }
+        result.push(current.trim());
+        return result;
+      };
+
+      // 1단계 파서: 기본 명렬표 csv 등록
+      const handleStudentListUpload = (text) => {
+        const lines = text.split(/\r?\n/);
+        let count = 0;
+        const newStudents = [];
+
+        lines.forEach(line => {
+          const cleanLine = line.trim();
+          if (!cleanLine) return;
+          const tokens = parseCSVLine(cleanLine).map(t => t.replace(/["'\s]/g, ''));
+
+          // 헤더 제거 조건
+          if (cleanLine.includes('학년') || cleanLine.includes('번호') || cleanLine.includes('성명')) return;
+
+          const grade = parseInt(tokens[0]);
+          const classNum = parseInt(tokens[1]);
+          const number = parseInt(tokens[2]);
+          const name = tokens[3];
+
+          if (grade && classNum && number && name && isNaN(name) && name.length >= 2) {
+            const id = 's_' + grade + '_' + classNum + '_' + number;
+            newStudents.push({
+              id, grade, classNum, number, name, gender: '학습자',
+              matches: {
+                '교과별 세부능력 및 특기사항': {},
+                '창체-동아리': { subject: '미지정', teacher: '대기중' },
+                '창체-스포츠활동': { subject: '스포츠활동', teacher: '체육교사' },
+                '자유학기-주제': { subject: '주제선택', teacher: '담당교사' },
+                '자율': { subject: '자율활동', teacher: '담임교사' },
+                '행발': { subject: '행동특성', teacher: '담임교사' }
+              }
+            });
+            count++;
+          }
+        });
+
+        if (count > 0) {
+          newStudents.sort((a, b) => a.grade - b.grade || a.classNum - b.classNum || a.number - b.number);
+          setStudents(newStudents);
+          setSelectedStudentId(newStudents[0].id);
+          setUploadLogs(prev => [...prev, '✅ [기본 명렬표] 로드 성공: ' + count + '명의 기본 뼈대 데이터 완성!']);
+        } else {
+          alert('❌ 명렬표 분석 실패! 첫 번째 파일은 학년,반,번호,이름 구조의 CSV여야 합니다.');
+        }
+      };
+
+      // 2단계 파서: 전체 시간표 기반 반별 교과목 자동 빌더
+      const handleTimetableUpload = (text) => {
+        if (students.length === 0) {
+          alert('❌ [Step 1] 기본 명렬표를 먼저 업로드해 주세요!');
+          return;
+        }
+
+        const lines = text.split(/\r?\n/);
+        const timetableMap = {}; // "Grade-Class": { "과목": "교사" }
+        let currentTargetGrade = 1;
+        let classHeaders = [];
+
+        lines.forEach(line => {
+          const cleanLine = line.trim();
+          if (!cleanLine) return;
+
+          const tokens = parseCSVLine(cleanLine).map(t => t.replace(/["']/g, ''));
+
+          // 학년 헤더 감지
+          if (cleanLine.includes('1학년')) currentTargetGrade = 1;
+          if (cleanLine.includes('2학년')) currentTargetGrade = 2;
+          if (cleanLine.includes('3학년')) currentTargetGrade = 3;
+
+          // 반 헤더 감지 및 인덱싱
+          if (cleanLine.includes('1반') && cleanLine.includes('2반')) {
+            classHeaders = tokens.map(t => {
+              const m = t.match(/(\d+)반/);
+              return m ? parseInt(m[1]) : null;
+            });
+            return;
+          }
+
+          // 시간표 슬롯 분석
+          tokens.forEach((cell, idx) => {
+            const classNum = classHeaders[idx];
+            if (!classNum) return;
+
+            // 과목명(교사명) 파싱용 정규식
+            const match = cell.match(/^([^\(]+)\(([^)]+)\)$/);
+            if (match) {
+              const subject = match[1].trim();
+              const teacher = match[2].trim();
+              const key = currentTargetGrade + '-' + classNum;
+
+              if (!timetableMap[key]) timetableMap[key] = {};
+              timetableMap[key][subject] = teacher;
+            }
+          });
+        });
+
+        // 학생 목록에 반별 교과 맵핑 주입
+        let count = 0;
+        const updatedStudents = students.map(student => {
+          const key = student.grade + '-' + student.classNum;
+          const classSubjects = timetableMap[key] || {};
+
+          Object.keys(classSubjects).forEach(subName => {
+            student.matches['교과별 세부능력 및 특기사항'][subName] = {
+              subject: subName,
+              teacher: classSubjects[subName]
+            };
+            count++;
+          });
+          return student;
+        });
+
+        setStudents(updatedStudents);
+        setUploadLogs(prev => [...prev, '✅ [학교 전체 시간표] 융합 완료: 학급별 교과담당 교사 자동 바인딩 성공!']);
+      };
+
+      // 3단계 파서: 동아리, 주제선택, 스포츠 활동 개별 배정 명렬 처리
+      const handleActivityUpload = (text, typeKey, typeLabel) => {
+        if (students.length === 0) {
+          alert('❌ [Step 1] 기본 명렬표를 먼저 업로드해 주세요!');
+          return;
+        }
+
+        const lines = text.split(/\r?\n/);
+        let count = 0;
+        const updatedStudents = [...students];
+
+        lines.forEach(line => {
+          const cleanLine = line.trim();
+          if (!cleanLine) return;
+
+          const tokens = parseCSVLine(cleanLine).map(t => t.replace(/["']/g, ''));
+          if (cleanLine.includes('학년') || cleanLine.includes('번호') || cleanLine.includes('성명')) return;
+
+          const grade = parseInt(tokens[0]);
+          const classNum = parseInt(tokens[1]);
+          const number = parseInt(tokens[2]);
+          const activityName = tokens[4];
+          const teacherName = tokens[5];
+
+          if (grade && classNum && number && activityName && teacherName) {
+            const student = updatedStudents.find(s => s.grade === grade && s.classNum === classNum && s.number === number);
+            if (student) {
+              student.matches[typeKey] = {
+                subject: activityName,
+                teacher: teacherName
+              };
+              count++;
+            }
+          }
+        });
+
+        setStudents(updatedStudents);
+        setUploadLogs(prev => [...prev, '✅ [' + typeLabel + '] 배정 연계 완료: 총 ' + count + '명 맞춤 동기화!']);
+      };
+
+      // 한글 안 깨지게 무조건 막아내는 하이브리드 파일 핸들러
+      const processFile = (file, mode, extraParam) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const text = e.target.result;
+          const hasKorean = /[\uac00-\ud7a3]/.test(text);
+
+          if (!hasKorean) {
+            const fallbackReader = new FileReader();
+            fallbackReader.onload = (fe) => {
+              triggerParsing(fe.target.result, mode, extraParam);
+            };
+            fallbackReader.readAsText(file, "EUC-KR");
+          } else {
+            triggerParsing(text, mode, extraParam);
+          }
+        };
+        reader.readAsText(file, "UTF-8");
+      };
+
+      const triggerParsing = (text, mode, extraParam) => {
+        if (mode === 'base') handleStudentListUpload(text);
+        if (mode === 'timetable') handleTimetableUpload(text);
+        if (mode === 'activity') handleActivityUpload(text, extraParam.typeKey, extraParam.typeLabel);
+      };
+
+      const handleTeacherLogin = (e) => {
+        e.preventDefault();
+        if (inputSchoolCode === adminConfig.schoolCode) {
+          setLoginMode('teacher');
+          setActiveSchool(adminConfig.schoolName);
+          setCurrentStep('workspace');
+        } else {
+          alert('❌ 등록되지 않은 학교 코드입니다.');
+        }
+      };
+
+      const handleAdminSetupAndLogin = (e) => {
+        e.preventDefault();
+        if (!setupCode || !setupName || !setupPassword) return alert('❌ 모든 값을 입력해 주세요.');
+        setAdminConfig({ schoolCode: setupCode, schoolName: setupName, adminPassword: setupPassword });
+        setLoginMode('admin');
+        setActiveSchool(setupName);
+        setCurrentStep('workspace');
+        alert('⚙️ [' + setupName + '] 관리자 모드로 진입합니다.');
+      };
+
+      const handlePurgeData = () => {
+        const pw = prompt('🛑 마스터 암호를 입력하세요:');
+        if (pw === adminConfig.adminPassword) {
+          setRequests([]); setStudents([]); setActiveSchool(null); setInputSchoolCode('');
+          alert('💥 데이터가 영구 파기되었습니다.');
+          setCurrentStep('gate');
+        } else {
+          alert('❌ 권한 거부');
+        }
+      };
+
+      const handleRequestSubmit = (e) => {
+        e.preventDefault();
+        if (!selectedStudentId) return alert('대상 학생을 선택해 주세요.');
+        const targetStudent = students.find(s => s.id === selectedStudentId);
+        
+        let matchInfo = { subject: reqType, teacher: '미지정' };
+        
+        if (reqType === '교과별 세부능력 및 특기사항') {
+          if (!selectedSubSubject) return alert('변경할 세부 교과목을 고르세요!');
+          const subjectObj = targetStudent.matches['교과별 세부능력 및 특기사항'] || {};
+          matchInfo = subjectObj[selectedSubSubject] || { subject: selectedSubSubject, teacher: '미배정교사' };
+        } else {
+          matchInfo = targetStudent.matches[reqType] || { subject: reqType, teacher: '미지정' };
+        }
+
+        const newReq = {
+          id: 'req_' + Date.now(),
+          studentId: targetStudent.id, studentName: targetStudent.name,
+          grade: targetStudent.grade, classNum: targetStudent.classNum, number: targetStudent.number,
+          type: reqType, detailType: matchInfo.subject || reqType, teacher: matchInfo.teacher,
+          beforeText, afterText, status: '미처리', comment: '', completedAt: null
+        };
+        setRequests([newReq, ...requests]);
+        setBeforeText(''); setAfterText('');
+        alert('✨ [' + matchInfo.teacher + '] 선생님 배정함으로 정정 요청이 상신되었습니다.');
+      };
+
+      const handleStatusUpdate = (reqId, nextStatus, customComment = '') => {
+        setRequests(requests.map(req => {
+          if (req.id === reqId) {
+            const now = new Date();
+            const timeStr = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0') + '-' + String(now.getDate()).padStart(2,'0') + ' ' + String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0');
+            return { ...req, status: nextStatus, comment: customComment, completedAt: nextStatus === '완료' ? timeStr : null };
+          }
+          return req;
+        }));
+      };
+
+      const teachersMap = {};
+      students.forEach(s => {
+        Object.keys(s.matches).forEach(k => {
+          if (k === '교과별 세부능력 및 특기사항') {
+            const subjectsObj = s.matches[k] || {};
+            Object.keys(subjectsObj).forEach(subKey => {
+              const tName = subjectsObj[subKey].teacher;
+              if (tName && tName !== '대기중') {
+                teachersMap[tName] = requests.filter(r => r.teacher === tName && r.status === '미처리').length;
+              }
+            });
+          } else {
+            const tName = s.matches[k].teacher;
+            if (tName && tName !== '대기중') {
+              teachersMap[tName] = requests.filter(r => r.teacher === tName && r.status === '미처리').length;
+            }
+          }
+        });
+      });
+
+      const getStudentSubjects = () => {
+        const targetStudent = students.find(s => s.id === selectedStudentId);
+        if (!targetStudent) return [];
+        const subjectsObj = targetStudent.matches['교과별 세부능력 및 특기사항'] || {};
+        return Object.keys(subjectsObj);
+      };
+
+      return (
+        <div className="min-h-screen bg-[#f8fafc] text-[#1e293b] flex flex-col antialiased font-sans">
+          {currentStep === 'gate' && (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 bg-gradient-to-br from-slate-50 to-indigo-50/30">
+              <div className="text-center mb-10">
+                <span className="bg-indigo-600 text-white text-[11px] font-black px-3 py-1 rounded-full tracking-widest uppercase">중학교 전용</span>
+                <h1 className="text-3xl font-black text-slate-900 mt-3 tracking-tight">생활기록부 정정 실시간 공유 워크 스페이스</h1>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-8 max-w-4xl w-full">
+                <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900 mb-1">교직원 시스템 입장</h2>
+                    <p className="text-xs text-slate-400 mb-6">등록된 학교 코드를 입력하여 입장합니다.</p>
+                  </div>
+                  <form onSubmit={handleTeacherLogin} className="space-y-4">
+                    <input type="text" value={inputSchoolCode} onChange={(e) => setInputSchoolCode(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-3.5 rounded-xl text-xs font-bold focus:outline-none focus:border-indigo-500" placeholder="학교 코드 입력 (기본: 세교2026)" />
+                    <button type="submit" className="w-full bg-indigo-600 text-white font-bold text-xs py-3.5 rounded-xl hover:bg-indigo-700 shadow-md transition-all">교사 전용 워크스페이스 진입</button>
+                  </form>
+                </div>
+                <form onSubmit={handleAdminSetupAndLogin} className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900 mb-1">관리자용 초기 인프라 개설</h2>
+                    <p className="text-xs text-slate-400">새 학교 마스터 인프라망을 실시간 구축합니다.</p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <input type="text" value={setupCode} onChange={(e) => setSetupCode(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs font-bold" placeholder="코드" />
+                    <input type="text" value={setupName} onChange={(e) => setSetupName(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs font-bold" placeholder="학교명" />
+                  </div>
+                  <input type="password" value={setupPassword} onChange={(e) => setSetupPassword(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs font-bold" placeholder="마스터 암호" />
+                  <button type="submit" className="w-full bg-slate-900 text-white font-bold text-xs py-3.5 rounded-xl shadow-md">인프라 생성 후 마스터 모드 진입</button>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {currentStep !== 'gate' && (
+            <>
+              <header className="bg-white border-b border-slate-200 sticky top-0 z-50 px-8 py-4 flex justify-between items-center shadow-sm">
+                <div className="flex items-center gap-3 cursor-pointer" onClick={() => setCurrentStep('workspace')}>
+                  <div className="bg-indigo-600 text-white p-2 rounded-xl">☁️</div>
+                  <h1 className="text-base font-extrabold text-slate-900">{activeSchool} 워크스페이스 {loginMode === 'admin' && <span className="ml-2 text-xs bg-red-50 text-red-600 border border-red-200 px-2 py-0.5 rounded font-black">ADMIN</span>}</h1>
+                </div>
+                <button onClick={() => setCurrentStep('workspace')} className="text-xs font-bold text-slate-500 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg">중앙 대시보드</button>
+              </header>
+
+              {currentStep === 'workspace' && (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 max-w-5xl w-full mx-auto">
+                  <h2 className="text-xl font-black mb-8 text-center text-slate-800">워크스페이스 대시보드 입장</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-6 w-full mb-8">
+                    <div onClick={() => setCurrentStep('upload')} className="bg-white p-6 rounded-3xl border border-slate-200 hover:border-indigo-500 cursor-pointer text-center transition-all group shadow-sm"><div className="text-3xl mb-3">📊</div><h3 className="text-sm font-bold">마스터 데이터 빌더</h3><p className="text-[11px] text-slate-400 mt-1">엑셀 파일 분할 업로드</p></div>
+                    <div onClick={() => setCurrentStep('request')} className="bg-white p-6 rounded-3xl border border-slate-200 hover:border-indigo-500 cursor-pointer text-center transition-all group shadow-sm"><div className="text-3xl mb-3">✍️</div><h3 className="text-sm font-bold">수정 요청하기</h3><p className="text-[11px] text-slate-400 mt-1">생기부 수정 요청</p></div>
+                    <div onClick={() => { setCurrentStep('subject'); setSelectedSubjectTeacher(null); }} className="bg-white p-6 rounded-3xl border border-slate-200 hover:border-indigo-500 cursor-pointer text-center transition-all group shadow-sm"><div className="text-3xl mb-3">👩‍🏫</div><h3 className="text-sm font-bold">교과 교사 확인</h3><p className="text-[11px] text-slate-400 mt-1">담당교사 반영 확인</p></div>
+                    <div onClick={() => setCurrentStep('homeroom')} className="bg-white p-6 rounded-3xl border border-slate-200 hover:border-indigo-500 cursor-pointer text-center transition-all group shadow-sm"><div className="text-3xl mb-3">📋</div><h3 className="text-sm font-bold">담임 교사 확인</h3><p className="text-[11px] text-slate-400 mt-1">우리 반 학급 모니터링</p></div>
+                  </div>
+                  <div className="flex justify-between items-center w-full border-t border-slate-200 pt-6">
+                    <button onClick={() => setCurrentStep('gate')} className="text-xs font-bold text-slate-400 hover:text-indigo-600">🔄 로그아웃</button>
+                    {loginMode === 'admin' && <button onClick={handlePurgeData} className="bg-red-600 text-white text-xs font-bold px-4 py-2 rounded-xl">⚠️ 전체 데이터 파기</button>}
+                  </div>
+                </div>
+              )}
+
+              {currentStep === 'upload' && (
+                <main className="p-8 max-w-4xl w-full mx-auto space-y-6">
+                  <div className="bg-white border border-slate-200 rounded-3xl p-8 shadow-sm space-y-6">
+                    <h2 className="text-base font-black text-slate-800 text-center mb-4">🛠️ 학교 인프라 마스터 데이터 빌더</h2>
+                    
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                      {/* Step 1 */}
+                      <div className="border border-slate-200 rounded-2xl p-4 flex flex-col justify-between bg-slate-50/50">
+                        <div>
+                          <span className="text-xs font-bold text-indigo-600">Step 1</span>
+                          <h4 className="text-sm font-bold mt-1 mb-2">기본 학생 명렬표</h4>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">학년, 반, 번호, 성명 구조의 기초 전교생 명단 csv 파일을 등록합니다.</p>
+                        </div>
+                        <input type="file" accept=".csv" onChange={(e) => processFile(e.target.files[0], 'base')} className="mt-4 text-xs block w-full text-slate-500 file:mr-2 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
+                      </div>
+
+                      {/* Step 2 */}
+                      <div className="border border-slate-200 rounded-2xl p-4 flex flex-col justify-between bg-slate-50/50">
+                        <div>
+                          <span className="text-xs font-bold text-emerald-600">Step 2</span>
+                          <h4 className="text-sm font-bold mt-1 mb-2">학교 전체 시간표</h4>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">요일별 반 배치 시간표 엑셀(CSV)을 올립니다. 교과 교사 지도를 자동 생성합니다.</p>
+                        </div>
+                        <input type="file" accept=".csv" onChange={(e) => processFile(e.target.files[0], 'timetable')} className="mt-4 text-xs block w-full text-slate-500 file:mr-2 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100" />
+                      </div>
+
+                      {/* Step 3 */}
+                      <div className="border border-slate-200 rounded-2xl p-4 flex flex-col justify-between bg-slate-50/50">
+                        <div>
+                          <span className="text-xs font-bold text-amber-600">Step 3</span>
+                          <h4 className="text-sm font-bold mt-1 mb-2">동아리/스포츠/주제 배정</h4>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">각 계 부서에서 취합된 명단(학번, 이름, 부서명, 교사명)을 각각 바인딩합니다.</p>
+                        </div>
+                        <div className="space-y-2 mt-3">
+                          <select id="activityType" className="w-full p-1.5 text-xs bg-white border rounded-lg font-bold">
+                            <option value="club">창체-동아리</option>
+                            <option value="sports">창체-스포츠활동</option>
+                            <option value="topic">자유학기-주제</option>
+                          </select>
+                          <input type="file" accept=".csv" onChange={(e) => {
+                            const mode = document.getElementById('activityType').value;
+                            let key = '창체-동아리';
+                            let label = '창체-동아리활동';
+                            if (mode === 'sports') { key = '창체-스포츠활동'; label = '창체-스포츠활동'; }
+                            if (mode === 'topic') { key = '자유학기-주제'; label = '자유학기 주제선택'; }
+                            processFile(e.target.files[0], 'activity', { typeKey: key, typeLabel: label });
+                          }} className="text-xs block w-full text-slate-500 file:mr-2 file:py-1 file:px-2 file:rounded-lg file:border-0 file:text-[11px] file:font-semibold file:bg-amber-50 file:text-amber-700 hover:file:bg-amber-100" />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 실시간 업로드 시스템 상태 콘솔 */}
+                    <div className="mt-6 bg-slate-900 text-emerald-400 p-4 rounded-xl font-mono text-xs space-y-1 min-h-[100px]">
+                      <div className="text-slate-400 border-b border-slate-700 pb-1.5 mb-1">📟 실시간 마스터 데이터 빌더 가동 상태:</div>
+                      {uploadLogs.length === 0 && <span className="text-slate-500">대기 중... 필수 3가지 마스터 파일들을 업로드해 주세요.</span>}
+                      {uploadLogs.map((log, i) => <div key={i}>{log}</div>)}
+                    </div>
+
+                    <div className="flex justify-center pt-2">
+                      <button onClick={() => setCurrentStep('workspace')} className="bg-slate-900 text-white font-bold text-xs px-6 py-2.5 rounded-xl">중앙 대시보드로 돌아가기</button>
+                    </div>
+                  </div>
+                </main>
+              )}
+
+              {currentStep === 'request' && (
+                <main className="p-8 max-w-[1400px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8">
+                  <div className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden h-fit">
+                    <div className="p-4 bg-slate-50 border-b border-slate-200 grid grid-cols-2 gap-2">
+                      <select value={filterGrade} onChange={(e) => setFilterGrade(Number(e.target.value))} className="w-full bg-white border p-2 rounded-lg text-xs font-bold text-slate-700"><option value="1">1학년</option><option value="2">2학년</option><option value="3">3학년</option></select>
+                      <select value={filterClass} onChange={(e) => setFilterClass(Number(e.target.value))} className="w-full bg-white border p-2 rounded-lg text-xs font-bold text-slate-700"><option value="1">1반</option><option value="2">2반</option><option value="3">3반</option></select>
+                    </div>
+                    <div className="p-4 space-y-1 max-h-[450px] overflow-y-auto">
+                      {students.filter(s => s.grade === filterGrade && s.classNum === filterClass).length === 0 ? (
+                        <div className="text-center text-[11px] text-slate-400 py-12">배정된 명렬표가 없습니다. 상단 대시보드 [마스터 데이터 빌더]에서 파일을 등록해 주세요.</div>
+                      ) : (
+                        students.filter(s => s.grade === filterGrade && s.classNum === filterClass).map(student => (
+                          <button key={student.id} type="button" onClick={() => {
+                            setSelectedStudentId(student.id);
+                            // 학생 선택 시 해당 학생의 세부 과목 첫 항목으로 상태 초기화
+                            const subjs = student.matches['교과별 세부능력 및 특기사항'] || {};
+                            const firstSub = Object.keys(subjs)[0] || '';
+                            setSelectedSubSubject(firstSub);
+                          }} className={`w-full text-left px-4 py-2.5 rounded-xl border text-xs font-bold transition-all ${selectedStudentId === student.id ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-slate-700 hover:border-slate-300'}`}>{student.number}번 {student.name}</button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                  
+                  <form onSubmit={handleRequestSubmit} className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border">
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 mb-1">정정 대상 항목 영역</label>
+                          <select value={reqType} onChange={(e) => { setReqType(e.target.value); setSelectedSubSubject(''); }} className="w-full bg-white border border-slate-200 p-2 rounded-xl text-xs font-bold text-slate-800">
+                            <option value="교과별 세부능력 및 특기사항">교과별 세부능력 및 특기사항</option>
+                            <option value="창체-동아리">창체-동아리활동</option>
+                            <option value="자유학기-주제">자유학기 주제선택</option>
+                            <option value="창체-스포츠활동">창체-스포츠활동</option>
+                            <option value="자율">자율활동 특기사항</option>
+                            <option value="행발">행동특성 및 종합의견</option>
+                          </select>
+                        </div>
+
+                        {reqType === '교과별 세부능력 및 특기사항' && (
+                          <div className="animate-fade-in">
+                            <label className="block text-[11px] font-bold text-indigo-600 mb-1">🔍 시간표 연동 세부 교과목 선택</label>
+                            <select value={selectedSubSubject} onChange={(e) => setSelectedSubSubject(e.target.value)} className="w-full bg-white border border-indigo-200 p-2 rounded-xl text-xs font-bold text-slate-800">
+                              <option value="">-- 자동 연계 수강 목록 --</option>
+                              {getStudentSubjects().map(sub => (
+                                <option key={sub} value={sub}>{sub}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col justify-center bg-white px-4 py-2 rounded-xl border text-xs h-fit self-end">
+                        <span className="text-[10px] font-bold text-indigo-600">⛓️ 나이스 인프라 통합 연계</span>
+                        <div className="font-extrabold mt-0.5">
+                          배정그룹: <span className="text-indigo-600">
+                            {reqType === '교과별 세부능력 및 특기사항' 
+                              ? (selectedSubSubject || '교과 미선택') 
+                              : ((students.find(s=>s.id===selectedStudentId)?.matches[reqType]?.subject) || '일반배정')}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          결재위원: <span className="text-indigo-700 font-bold">
+                            {reqType === '교과별 세부능력 및 특기사항'
+                              ? ((students.find(s=>s.id===selectedStudentId)?.matches['교과별 세부능력 및 특기사항']?.[selectedSubSubject]?.teacher) || '교과담당교사')
+                              : ((students.find(s=>s.id===selectedStudentId)?.matches[reqType]?.teacher) || '담임교사')} 선생님
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <textarea value={beforeText} onChange={(e) => setBeforeText(e.target.value)} rows="6" className="w-full border rounded-xl p-3 text-xs" placeholder="정정 전 원본 내용을 입력하세요."></textarea>
+                      <textarea value={afterText} onChange={(e) => setAfterText(e.target.value)} rows="6" className="w-full border rounded-xl p-3 text-xs" placeholder="정정 후 변경안을 입력하세요."></textarea>
+                    </div>
+                    <button type="submit" className="w-full bg-slate-900 text-white font-bold text-xs py-3.5 rounded-xl">정정 요청서 실시간 상신</button>
+                  </form>
+                </main>
+              )}
+
+              {currentStep === 'subject' && (
+                <main className="p-8 max-w-[1400px] w-full mx-auto space-y-6">
+                  {!selectedSubjectTeacher ? (
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+                      <h2 className="text-sm font-bold text-slate-700 mb-4">선생님의 성함을 선택하시면 해당 정정함이 열립니다.</h2>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                        {Object.keys(teachersMap).length === 0 ? (
+                          <div className="col-span-5 text-center py-12 text-xs text-slate-400">명렬표 파일이 매핑되지 않았거나 배정된 요청 건이 없습니다.</div>
+                        ) : (
+                          Object.keys(teachersMap).map(tName => (
+                            <button key={tName} onClick={() => setSelectedSubjectTeacher(tName)} className="bg-white border p-3.5 text-xs font-bold text-slate-700 flex justify-between items-center rounded-xl shadow-sm">
+                              <span>{tName} 선생님</span>
+                              {teachersMap[tName] > 0 && <span className="bg-rose-500 text-white text-[10px] w-5 h-5 rounded-full flex items-center justify-center font-mono">{teachersMap[tName]}</span>}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <button onClick={() => setSelectedSubjectTeacher(null)} className="text-xs bg-white border text-slate-600 px-4 py-2 rounded-xl font-bold">⬅️ 전체 교직원 목록 복귀</button>
+                      <h3 className="text-sm font-black text-slate-800">👩‍🏫 [ {selectedSubjectTeacher} 교사 ] 결재 검토인 단독 피드</h3>
+                      {requests.filter(r => r.teacher === selectedSubjectTeacher).length === 0 ? (
+                        <div className="bg-white border p-16 rounded-2xl text-center text-xs text-slate-400">도착한 정정 요청이 없습니다. 🎉</div>
+                      ) : (
+                        requests.filter(r => r.teacher === selectedSubjectTeacher).map(req => (
+                          <div key={req.id} className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+                            <div className="flex justify-between items-center border-b pb-3">
+                              <span className="text-xs font-bold">{req.grade}학년 {req.classNum}반 {req.studentName} ── <span className="text-indigo-600 font-bold">{req.detailType}</span></span>
+                              <span className="text-[10px] font-bold px-3 py-1 rounded-full bg-amber-50 text-amber-700">{req.status}</span>
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                              <div className="bg-rose-50/40 p-3 rounded-xl line-through text-slate-500">원문: {req.beforeText}</div>
+                              <div className="bg-indigo-50/40 p-3 rounded-xl font-bold">변경안: {req.afterText}</div>
+                            </div>
+                            {req.comment && <div className="text-[11px] text-rose-600 font-bold bg-rose-50 p-2 rounded-lg">⚠️ 미수정 반려 사유 피드백: {req.comment}</div>}
+                            <div className="flex justify-end gap-2">
+                              <button onClick={() => {const r = prompt('보완 반려 사유를 입력하세요:'); if(r) handleStatusUpdate(req.id, '반려', r)}} className="text-xs font-bold text-rose-600 border border-rose-200 px-4 py-2 rounded-xl hover:bg-rose-50 transition-colors">보완 요청 반려</button>
+                              <button onClick={() => handleStatusUpdate(req.id, '완료')} className="text-xs font-bold bg-indigo-600 text-white px-6 py-2 rounded-xl shadow-md">확인 및 반영 완료</button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </main>
+              )}
+
+              {currentStep === 'homeroom' && (
+                <main className="p-8 max-w-[1400px] w-full mx-auto">
+                  <div className="bg-white border border-slate-200 rounded-3xl shadow-sm overflow-hidden">
+                    <div className="p-6 border-b bg-slate-50/40 flex justify-between items-center">
+                      <div><h2 className="text-base font-black">학급별 정정대장 종합 현황판</h2></div>
+                      <div className="flex items-center gap-2 bg-white p-2 rounded-2xl border text-xs">
+                        <select value={filterGrade} onChange={(e) => setFilterGrade(Number(e.target.value))} className="border-0 font-bold text-indigo-600"><option value="1">1학년</option><option value="2">2학년</option><option value="3">3학년</option></select>
+                        <select value={filterClass} onChange={(e) => setFilterClass(Number(e.target.value))} className="border-0 font-bold text-indigo-600"><option value="1">1반</option><option value="2">2반</option><option value="3">3반</option></select>
+                      </div>
+                    </div>
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 text-slate-400 font-bold border-b"><th className="p-4">번호</th><th className="p-4">성명</th><th className="p-4">과목/부서</th><th className="p-4">담당교사</th><th className="p-4">변경안 요약</th><th className="p-4">현황</th></tr>
+                      </thead>
+                      <tbody>
+                        {requests.filter(r => r.grade === filterGrade && r.classNum === filterClass).length === 0 ? (
+                          <tr><td colSpan="6" className="text-center py-16 text-slate-400">상신된 정정 데이터가 없습니다.</td></tr>
+                        ) : (
+                          requests.filter(r => r.grade === filterGrade && r.classNum === filterClass).map(req => (
+                            <tr key={req.id} className="border-b">
+                              <td className="p-4">{req.number}번</td>
+                              <td className="p-4 font-bold">{req.studentName}</td>
+                              <td className="p-4">{req.detailType}</td>
+                              <td className="p-4">{req.teacher}</td>
+                              <td className="p-4 truncate max-w-xs">{req.afterText}</td>
+                              <td className="p-4">
+                                {req.status === '완료' ? (
+                                  <span className="text-emerald-600 font-extrabold text-[11px] flex flex-col">✓ 반영완료 <span className="text-[9px] text-slate-400 font-mono font-normal">{req.completedAt}</span></span>
+                                ) : req.status === '반려' ? (
+                                  <span className="text-rose-600 font-extrabold text-[11px] flex flex-col">🛑 보완반려 <span className="text-[9px] text-slate-400 font-normal truncate max-w-[120px]">{req.comment}</span></span>
+                                ) : (
+                                  <span className="text-amber-600 font-extrabold text-[11px]">⏳ 검토 처리중</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </main>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
